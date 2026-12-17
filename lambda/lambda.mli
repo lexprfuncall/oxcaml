@@ -195,13 +195,17 @@ type primitive =
       array_kind * array_index_kind * unit mixed_block_element * int list
   | Pidx_deepen of unit mixed_block_element * int list
   (* Context switches *)
-  | Pwith_stack
-  | Pwith_stack_preemptible
+  | Pwith_stack of layout
+  | Pwith_stack_preemptible of layout
+  | Pwith_stack_handled of layout
+  | Pwith_stack_preemptible_handled of layout
   | Pperform
-  | Pcontinue
-  | Pdiscontinue
-  | Pdiscontinue_with_backtrace
-  | Preperform
+  | Pperform_handled
+  | Pcontinue of layout
+  | Pdiscontinue of layout
+  | Pdiscontinue_with_backtrace of layout
+  | Preperform of layout
+  | Preperform_handled of layout
   (* External call *)
   | Pccall of external_call_description
   (* Exceptions *)

@@ -40,6 +40,8 @@ struct stack_handler {
   value handle_effect;
   value handle_tick; /* tick handler callback, or NULL. */
   struct stack_info* parent; /* parent OCaml stack if any */
+  void* apply_effect; /* result-typed apply stub for handle_effect */
+  uintnat is_handled; /* 1 if handle_effect uses 4-arg handled protocol */
 };
 
 /* stack_info describes the OCaml stack. It is used for:
@@ -188,6 +190,8 @@ struct stack_info {
 #define Stack_handle_effect(stk) (stk)->handler->handle_effect
 #define Stack_handle_tick(stk) (stk)->handler->handle_tick
 #define Stack_parent(stk) (stk)->handler->parent
+#define Stack_handle_apply(stk) (stk)->handler->apply_effect
+#define Stack_is_handled(stk) (stk)->handler->is_handled
 #define Stack_is_preemptible(stk) ((stk)->tls_state != Val_null)
 
 /* Stack layout for native code. Stack grows downwards.
@@ -475,8 +479,20 @@ void caml_scan_stack(
   scanning_action f, scanning_action_flags fflags, void* fdata,
   struct stack_info* stack, value* v_gc_regs);
 
+#ifdef NATIVE_CODE
+value caml_alloc_stack(value hval, value hexn, value heff, void* happly);
+value caml_alloc_stack_preemptible(value hval, value hexn, value heff,
+                                   value htick, void* happly);
+value caml_alloc_stack_handled(value hval, value hexn, value heff,
+                               void* happly);
+value caml_alloc_stack_preemptible_handled(value hval, value hexn, value heff,
+                                           value htick, void* happly);
+CAMLextern value caml_box_handled_effect_reperform(value h, value op,
+                                                   value cont);
+#else
 value caml_alloc_stack(value hval, value hexn, value heff);
 value caml_alloc_stack_preemptible(value hval, value hexn, value heff, value htick);
+#endif
 
 /* try to grow the stack until at least required_size words are available.
    returns nonzero on success */
@@ -617,6 +633,8 @@ CAMLnoret CAMLextern void caml_raise_resume_failure (void);
 CAMLnoret CAMLextern void caml_raise_unhandled_effect (value effect);
 
 value caml_make_unhandled_effect_exn (value effect);
+
+CAMLextern value caml_box_handled_effect(value h, value op);
 
 #endif /* CAML_INTERNALS */
 
