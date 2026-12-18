@@ -84,6 +84,10 @@ CHECK_ASM_OFFSET(Stack_idled_from_high_offset,
                  offsetof(struct stack_info, idled_from_high));
 CHECK_ASM_OFFSET(Stack_dirty_minor_cycle_offset,
                  offsetof(struct stack_info, dirty_minor_cycle));
+CHECK_ASM_OFFSET(Stack_dirty_next_offset,
+                 offsetof(struct stack_info, dirty_next));
+CHECK_ASM_OFFSET(Minor_tables_dirty_suspended_stacks_offset,
+                 offsetof(struct caml_minor_tables, dirty_suspended_stacks));
 CHECK_ASM_OFFSET(Handler_value_offset,
                  offsetof(struct stack_handler, handle_value));
 CHECK_ASM_OFFSET(Handler_exception_offset,
@@ -96,6 +100,7 @@ CHECK_ASM_OFFSET(Handler_apply_offset,
                  offsetof(struct stack_handler, apply_effect));
 CHECK_ASM_OFFSET(Handler_is_handled_offset,
                  offsetof(struct stack_handler, is_handled));
+CHECK_ASM_OFFSET(Dynamic_cache_dirty, offsetof(dynamic_cache_s, dirty));
 CHECK_ASM_OFFSET(Dynamic_cache, offsetof(dynamic_cache_s, tbl));
 CHECK_ASM_OFFSET(Dynamic_binding_size, sizeof(dynamic_binding_s));
 CHECK_ASM_OFFSET(Dynamic_binding_var, offsetof(dynamic_binding_s, dyn));
@@ -749,10 +754,18 @@ static int64_t new_fiber_id(void)
 
 extern void caml_apply3(void);
 
+static void* resolve_effect_apply(value heff, void* happly, intnat arity) {
+  if (Is_block(heff) && Arity_closinfo(Closinfo_val(heff)) == arity) {
+    return (void *)Field(heff, 2);
+  }
+  return happly;
+}
+
 static value alloc_stack_native(value hval, value hexn, value heff,
                                 value htick, void* happly,
                                 uintnat is_handled, bool preemptible) {
   const int64_t id = new_fiber_id();
+  happly = resolve_effect_apply(heff, happly, is_handled ? 4 : 3);
   struct stack_info *stack =
       alloc_size_class_stack_noexc(caml_fiber_wsz, 0 /* first bucket */, hval,
                                    hexn, heff, htick, happly, is_handled,
@@ -2359,7 +2372,7 @@ CAMLprim value caml_continuation_update_handler_noexc
      [Effect.Shallow]), so clear [is_handled] and reset the apply stub. */
   Stack_is_handled(stk) = 0;
 #ifdef NATIVE_CODE
-  Stack_handle_apply(stk) = (void *)&caml_apply3;
+  Stack_handle_apply(stk) = resolve_effect_apply(heff, (void *)&caml_apply3, 3);
 #endif
   caml_record_dirty_suspended_stack(Stack_of_embedded_cont(cont));
   caml_continuation_replace(cont, stk);
