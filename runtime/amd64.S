@@ -140,6 +140,9 @@ G(name):
 #define Stack_idled_from_high    Stack_idled_from_high_offset
 #define Stack_dirty_minor_cycle  Stack_dirty_minor_cycle_offset
 #define Stack_mark_cycle         Stack_mark_cycle_offset
+#define Stack_dirty_next         Stack_dirty_next_offset
+#define Minor_tables_dirty_suspended_stacks \
+        Minor_tables_dirty_suspended_stacks_offset
 #define Handler_value            Handler_value_offset
 #define Handler_exception        Handler_exception_offset
 #define Handler_effect           Handler_effect_offset
@@ -303,6 +306,9 @@ X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(
 
 #define FLUSH_DYNAMIC_CACHE(reg)                    \
         movq    Caml_state(dynamic_bindings), reg; \
+        cmpq    $0, Dynamic_cache_dirty(reg); \
+        je      77f; \
+        movq    $0, Dynamic_cache_dirty(reg); \
         movq    $0, (Dynamic_cache + 0*Dynamic_binding_size + Dynamic_binding_var)(reg) ; \
         movq    $0, (Dynamic_cache + 1*Dynamic_binding_size + Dynamic_binding_var)(reg) ; \
         movq    $0, (Dynamic_cache + 2*Dynamic_binding_size + Dynamic_binding_var)(reg) ; \
@@ -310,7 +316,8 @@ X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(
         movq    $0, (Dynamic_cache + 4*Dynamic_binding_size + Dynamic_binding_var)(reg) ; \
         movq    $0, (Dynamic_cache + 5*Dynamic_binding_size + Dynamic_binding_var)(reg) ; \
         movq    $0, (Dynamic_cache + 6*Dynamic_binding_size + Dynamic_binding_var)(reg) ; \
-        movq    $0, (Dynamic_cache + 7*Dynamic_binding_size + Dynamic_binding_var)(reg)
+        movq    $0, (Dynamic_cache + 7*Dynamic_binding_size + Dynamic_binding_var)(reg); \
+77:
 
 /* See [caml_tls_update_cache]: set (Caml_state->tls_state) to the nearest TLS.
    Must occur after switching stacks. Clobbers reg_stk and reg_tmp. */
@@ -323,6 +330,51 @@ X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(
         movq    Handler_parent(reg_stk), reg_stk;   \
         jmp     9b;                                 \
 8:      movq    reg_tmp, Caml_state(tls_state)
+
+/* Record [reg_stk] in [Caml_state->minor_tables->dirty_suspended_stacks] if
+   not already recorded for [caml_minor_cycles_started].
+   Clobbers %rcx, %rdx, %r12. Preserves %rax, %rbx, %rdi, %rsi, %r10, %r11. */
+#if defined(WITH_THREAD_SANITIZER)
+#define RECORD_DIRTY_SUSPENDED_STACK(reg_stk)                             \
+        LEA_VAR(caml_minor_cycles_started, %rcx);                         \
+        movq    (%rcx), %rcx;                                             \
+        cmpq    %rcx, Stack_dirty_minor_cycle(reg_stk);                   \
+        je      78f;                                                      \
+        pushq   %rax; CFI_ADJUST(8);                                      \
+        pushq   %rbx; CFI_ADJUST(8);                                      \
+        pushq   %rdi; CFI_ADJUST(8);                                      \
+        pushq   %rsi; CFI_ADJUST(8);                                      \
+        pushq   %r10; CFI_ADJUST(8);                                      \
+        pushq   %r11; CFI_ADJUST(8);                                      \
+        movq    reg_stk, C_ARG_1;                                         \
+        SWITCH_OCAML_TO_C;                                                \
+        C_call  (GCALL(caml_record_dirty_suspended_stack));               \
+        SWITCH_C_TO_OCAML;                                                \
+        popq    %r11; CFI_ADJUST(-8);                                     \
+        popq    %r10; CFI_ADJUST(-8);                                     \
+        popq    %rsi; CFI_ADJUST(-8);                                     \
+        popq    %rdi; CFI_ADJUST(-8);                                     \
+        popq    %rbx; CFI_ADJUST(-8);                                     \
+        popq    %rax; CFI_ADJUST(-8);                                     \
+78:
+#else
+#define RECORD_DIRTY_SUSPENDED_STACK(reg_stk)                             \
+        LEA_VAR(caml_minor_cycles_started, %rcx);                         \
+        movq    (%rcx), %rcx;                                             \
+        movq    Stack_dirty_minor_cycle(reg_stk), %rdx;                   \
+        cmpq    %rcx, %rdx;                                               \
+        je      78f;                                                      \
+        movq    %rax, %r12;                                               \
+        movq    %rdx, %rax;                                               \
+        lock cmpxchgq %rcx, Stack_dirty_minor_cycle(reg_stk);             \
+        movq    %r12, %rax;                                               \
+        jne     78f;                                                      \
+        movq    Caml_state(minor_tables), %rcx;                           \
+        movq    Minor_tables_dirty_suspended_stacks(%rcx), %rdx;          \
+        movq    %rdx, Stack_dirty_next(reg_stk);                          \
+        movq    reg_stk, Minor_tables_dirty_suspended_stacks(%rcx);       \
+78:
+#endif
 
 /* When ThreadSanitizer instrumentation is enabled, the code must call
    the C functions __tsan_func_entry and __tsan_func_exit to signal
@@ -369,7 +421,7 @@ X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(
     /* switch stacks */                                   \
         movq    %r10, Caml_state(current_stack);          \
         movq    Stack_sp(%r10), %rsp;                     \
-        CFI_DEF_CFA_OFFSET(8);                            \
+        CFI_DEF_CFA_OFFSET(RETADDR_ENTRY_SIZE);           \
     /* restore exn_handler for new stack */               \
         movq    Stack_exception(%r10), %r12;              \
         movq    %r12, Caml_state(exn_handler);            \
@@ -1365,23 +1417,9 @@ FUNCTION(caml_perform)
 CFI_STARTPROC
     /*  %rax: effect to perform */
         movq    Caml_state(current_stack), %rsi /* %rsi := old stack */
-        LEA_VAR(caml_minor_cycles_started, %r11)
-        movq    (%r11), %r11
-        cmpq    %r11, Stack_dirty_minor_cycle(%rsi)
-        je      LBL(perform_dirty_recorded)
-        movq    %rax, %r12                      /* save effect across C call */
-        movq    %rsi, %r13                      /* save old stack across C call */
-        movq    %rsi, C_ARG_1
-        SWITCH_OCAML_TO_C
-        C_call  (GCALL(caml_record_dirty_suspended_stack))
-        SWITCH_C_TO_OCAML
-        movq    %r12, %rax
-        movq    %r13, %rsi
-LBL(perform_dirty_recorded):
-        movq    %rsp, Stack_sp(%rsi)
+        RECORD_DIRTY_SUSPENDED_STACK(%rsi)
         leaq    Stack_cont_last_fiber(%rsi), %rbx /* %rbx := &old_stack->cont_last_fiber */
         leaq    1(%rsi), %rdi                     /* %rdi (last_fiber) := Val_ptr(old stack) */
-        movq    $0, Cont_gc_regs(%rbx)
 LBL(do_perform):
     /*  %rdi: last_fiber
         %rsi: old stack */
@@ -1565,18 +1603,7 @@ CFI_STARTPROC
         GC drained the buffer before this reperform appended a stack with young
         pointers. */
 LBL(reperform_check_dirty):
-        LEA_VAR(caml_minor_cycles_started, %r11)
-        movq    (%r11), %r11
-        cmpq    %r11, Stack_dirty_minor_cycle(%r10)
-        je      LBL(reperform_append)
-        movq    %rax, %r12               /* save effect across C call */
-        movq    %rdi, %r13               /* save last_fiber across C call */
-        movq    %r10, C_ARG_1            /* C_ARG_1 := head stack */
-        SWITCH_OCAML_TO_C
-        C_call  (GCALL(caml_record_dirty_suspended_stack))
-        SWITCH_C_TO_OCAML
-        movq    %r12, %rax
-        movq    %r13, %rdi
+        RECORD_DIRTY_SUSPENDED_STACK(%r10)
 LBL(reperform_append):
         movq    Caml_state(current_stack), %rsi  /* %rsi := old stack */
         movq    Stack_handler_from_cont(%rdi), %r10
@@ -1597,27 +1624,14 @@ CFI_STARTPROC
         movq    Stack_handler(%rsi), %r11
         cmpq    $0, Handler_is_handled(%r11)
         je      LBL(perform_handled_slow)
-        LEA_VAR(caml_minor_cycles_started, %r11)
-        movq    (%r11), %r11
-        cmpq    %r11, Stack_dirty_minor_cycle(%rsi)
-        je      LBL(perform_handled_dirty_recorded)
-        movq    %rax, %r12                      /* save handler across C call */
-        movq    %rsi, %r13                      /* save old stack across C call */
-        movq    %rsi, C_ARG_1
-        SWITCH_OCAML_TO_C
-        C_call  (GCALL(caml_record_dirty_suspended_stack))
-        SWITCH_C_TO_OCAML
-        movq    %r12, %rax
-        movq    %r13, %rsi
-LBL(perform_handled_dirty_recorded):
-        movq    %rsp, Stack_sp(%rsi)
+        RECORD_DIRTY_SUSPENDED_STACK(%rsi)
         leaq    Stack_cont_last_fiber(%rsi), %rdi /* %rdi := cont */
-        movq    $0, Cont_gc_regs(%rdi)
 LBL(do_perform_handled):
     /*  %rax: handler
         %rbx: op
         %rdi: continuation
-        %rsi: old stack */
+        %rsi: old stack
+        %r11: Stack_handler(%rsi) */
 #if defined(WITH_THREAD_SANITIZER)
         ENTER_FUNCTION
         TSAN_SAVE_CALLER_REGS
@@ -1634,7 +1648,6 @@ LBL(do_perform_handled):
         ptwriteq Stack_id(%rsi)
 1:      leaq    1(%rsi), %rcx
         movq    %rcx, Cont_last_fiber(%rdi) /* Set last fiber in continuation */
-        movq    Stack_handler(%rsi), %r11   /* %r11 := old stack -> handler */
         movq    Handler_parent(%r11), %r10  /* %r10 := parent stack */
 #if defined(WITH_THREAD_SANITIZER)
         pushq   %rax; CFI_ADJUST(8);
@@ -1709,25 +1722,14 @@ CFI_STARTPROC
         movq    Cont_last_fiber(%rdi), %rsi
         leaq    -Stack_cont_last_fiber(%rdi), %r10 /* %r10 := head stack */
 LBL(reperform_handled_check_dirty):
-        LEA_VAR(caml_minor_cycles_started, %r11)
-        movq    (%r11), %r11
-        cmpq    %r11, Stack_dirty_minor_cycle(%r10)
-        je      LBL(reperform_handled_append)
-        movq    %rax, %r12
-        movq    %rdi, %r13
-        movq    %r10, C_ARG_1
-        SWITCH_OCAML_TO_C
-        C_call  (GCALL(caml_record_dirty_suspended_stack))
-        SWITCH_C_TO_OCAML
-        movq    %r12, %rax
-        movq    %r13, %rdi
-        movq    Cont_last_fiber(%rdi), %rsi
+        RECORD_DIRTY_SUSPENDED_STACK(%r10)
 LBL(reperform_handled_append):
         movq    %rsi, %r10                       /* %r10 := last_fiber */
         movq    Caml_state(current_stack), %rsi  /* %rsi := old stack */
         movq    Stack_handler_from_cont(%r10), %r10
         movq    %rsi, Handler_parent(%r10)       /* Append to last_fiber */
         UPDATE_BASE_POINTER(%r10)
+        movq    Stack_handler(%rsi), %r11
         jmp     LBL(do_perform_handled)
 LBL(reperform_handled_slow):
         ENTER_FUNCTION
@@ -1835,9 +1837,10 @@ END_FUNCTION(caml_preempt)
         je     1f ; \
         cmpq   $0, Stack_idled_from_high(%r10) ; \
         jne    1f ; \
-        movq   $1, Cont_last_fiber(%rax) ; /* Val_ptr(NULL) */ \
         movq   Cont_gc_regs(%rax), %rdx ; \
-        movq   $0, Cont_gc_regs(%rax) ; \
+        testq  %rdx, %rdx ; \
+        jnz    1f ; \
+        movq   $1, Cont_last_fiber(%rax) ; /* Val_ptr(NULL) */ \
         jmp    2f ; \
 1:      movq   %rax, %r13 ;             /* %r13 := the continuation */ \
         pushq  Cont_gc_regs(%rax) ;     /* 0 for normal, gc_regs for preemption */ \
@@ -1867,11 +1870,17 @@ END_FUNCTION(caml_preempt)
        computation that was not originally run here. */ \
         UPDATE_BASE_POINTER(%rdi) ; \
         SWITCH_OCAML_STACKS ; \
-        FLUSH_DYNAMIC_CACHE(%r13) ; \
-    /* Recompute the cached TLS state. */ \
-        movq    %r10, %r13 ; \
+        FLUSH_DYNAMIC_CACHE(%rcx) ; \
+    /* Recompute the cached TLS state unless resuming a single stack \
+       with no TLS (which inherits the parent's already-cached TLS). */ \
+        leaq    -1(%r13), %rcx ; \
+        cmpq    %r10, %rcx ; \
+        jne     4f ; \
+        cmpq    $0, Stack_tls_state(%r10) ; \
+        je      5f ; \
+4:      movq    %r10, %r13 ; \
         UPDATE_TLS_CACHE(%r13, %rcx) ; \
-        testq   %rdx, %rdx ;               /* Do we have a gc_regs? */ \
+5:      testq   %rdx, %rdx ;               /* Do we have a gc_regs? */ \
         jnz     LBL(resume_preemption)
 
 FUNCTION(caml_continue)
@@ -1879,8 +1888,22 @@ CFI_STARTPROC
     /* %rax -> continuation, %rbx -> value */
         DO_RESUME_SWITCH
 LBL(caml_continue_enter):
-    /* Return the value to the perform site on the resumed stack. */
+    /* Return the value to the perform site on the resumed stack.
+       Handled-effect perform sites use push+jmp so we return via pop+jmp
+       to avoid perturbing the hardware RSB; Stdlib.Effect perform sites
+       use call so we return via ret. */
         movq    %rbx, %rax
+        movq    Stack_handler(%r10), %rcx
+        cmpq    $0, Handler_is_handled(%rcx)
+        je      LBL(caml_continue_ret)
+        CFI_REMEMBER_STATE
+        popq    %rcx
+        CFI_ADJUST(-8)
+        CFI_REGISTER(rip, rcx)
+        jmp     *%rcx
+LBL(caml_continue_ret):
+        CFI_RESTORE_STATE
+        CFI_DEF_CFA_OFFSET(8)
         ret
 LBL(resume_preemption): /* %rdx -> gc_regs */
         /* This continuation represents a preemption, meaning we have to restore
@@ -1904,6 +1927,10 @@ LBL(continuation_already_resumed):
     /* Drop the gc_regs slot pushed by DO_RESUME_SWITCH, so that the
        caller's return address is on top of the stack again if it is
        scanned during the raise. */
+        CFI_DEF_CFA_OFFSET(16)
+#ifdef WITH_FRAME_POINTERS
+        CFI_RESTORE(rbp)
+#endif
         addq    $8, %rsp
         CFI_ADJUST(-8)
         ENTER_FUNCTION

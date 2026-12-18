@@ -1613,9 +1613,21 @@ let emit_instr env i =
   | Lcall_op Lcall_ind ->
     A.ins1 BLR (H.reg_x i.arg.(0));
     record_frame env i.live (Dbg_other i.dbg)
-  | Lcall_op (Lcall_imm { func }) ->
-    A.ins1 BL (symbol (Needs_reloc CALL26) (symbol_of_cmm_symbol func));
-    record_frame env i.live (Dbg_other i.dbg)
+  | Lcall_op (Lcall_imm { func }) -> (
+    match func.sym_name with
+    | "caml_perform_handled" ->
+      (* Load the return label into LR and branch without pushing onto the
+         hardware return address stack. Paired with [br] in [caml_continue] so
+         a non-tail [bl caml_continue] matches [effc]'s [ret] when the fiber
+         performs at the same call depth. Plain [caml_perform] keeps [bl]/[ret]
+         so tail-resuming [Stdlib.Effect] handlers stay RAS-balanced. *)
+      let lbl = record_frame_label env i.live (Dbg_other i.dbg) in
+      A.ins2 ADR O.lr (label Same_section_and_unit lbl);
+      A.ins1 B (symbol (Needs_reloc JUMP26) (symbol_of_cmm_symbol func));
+      D.define_label lbl
+    | _ ->
+      A.ins1 BL (symbol (Needs_reloc CALL26) (symbol_of_cmm_symbol func));
+      record_frame env i.live (Dbg_other i.dbg))
   | Lcall_op Ltailcall_ind -> A.ins1 BR (H.reg_x i.arg.(0))
   | Lcall_op (Ltailcall_imm { func }) ->
     if String.equal func.sym_name (Env.function_name env)
