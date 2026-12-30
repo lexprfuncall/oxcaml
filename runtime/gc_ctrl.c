@@ -452,7 +452,6 @@ struct gc_tweak {
 };
 
 extern uintnat caml_small_heap_limit; /* see major_gc.c */
-extern uintnat caml_init_local_arena_bsize; /* see memory.c */
 extern uintnat caml_madvise_local_arenas; /* see memory.c */
 
 static struct gc_tweak gc_tweaks[] = {

@@ -295,6 +295,33 @@ CAMLextern uintnat caml_free_local_arenas(caml_local_arenas* s);
    must be up to date (see [caml_refresh_locals]). */
 void caml_trim_local_arenas(struct stack_info* stack);
 
+/* The size in bytes of a stack's first local arena (see memory.c). */
+extern uintnat caml_init_local_arena_bsize;
+
+/* Whether [s] is a single initial-sized local arena that may be retained
+   on a cached stack across fiber reuse. */
+Caml_inline bool caml_local_arenas_can_retain(const caml_local_arenas* s)
+{
+  return s->count == 1
+         && s->capacity == Init_local_arenas_capacity
+         && s->arenas[0].length == caml_init_local_arena_bsize;
+}
+
+/* Under DEBUG, poison a retained single local arena so stale values from
+   the previous fiber cannot be observed through it. */
+Caml_inline void caml_local_arena_debug_clear(caml_local_arenas* s)
+{
+#ifdef DEBUG
+  char* base = s->arenas[0].base;
+  uintnat len = s->arenas[0].length;
+  for (uintnat i = 0; i < len; i += sizeof(value)) {
+    *((header_t*)(base + i)) = Debug_uninit_local;
+  }
+#else
+  (void)s;
+#endif
+}
+
 #endif /* CAML_INTERNALS */
 
 struct caml__roots_block {

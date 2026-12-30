@@ -668,6 +668,28 @@ static void minor_gc_request_hysteresis(void)
 }
 #endif /* STACK_GUARD_PAGES */
 
+/* Maximum number of cached stacks per size class in a domain's local cache
+   that may retain an initial-sized local arena. Bounds retained arena memory
+   per domain even when no minor GC flushes the cache. */
+#define Max_retained_local_arenas_per_cache 64
+
+static void stack_free_local_arenas(struct stack_info* stack)
+{
+  caml_local_arenas* locals = stack->local_arenas;
+  if (locals != NULL) {
+    int count = locals->count;
+    uintnat bsize = caml_free_local_arenas(locals);
+    stack->local_arenas = NULL;
+    stack->local_sp = 0;
+    stack->local_top = NULL;
+    stack->local_limit = 0;
+    CAML_GC_MESSAGE(LOCALS,
+                    "Fiber %"ARCH_INT64_PRINTF_FORMAT"d: freed %d local "
+                    "arenas, %"ARCH_INTNAT_PRINTF_FORMAT"u bytes.\n",
+                    (ARCH_INT64_TYPE)stack->id, count, bsize);
+  }
+}
+
 /* Allocate a stack that the local cache could not supply: from the global
    caches when possible, otherwise a fresh one. Returns NULL on allocation
    failure. The result's [cache_bucket] is set. */
@@ -691,7 +713,10 @@ stack_alloc_uncached(mlsize_t wosize, int cache_bucket, int64_t id)
       }
     }
     caml_plat_unlock(&stack_cache_global_lock);
-    if (cached != NULL) return stack_of_cached(cached);
+    if (cached != NULL) {
+      CAMLassert(cached->stack.local_arenas == NULL);
+      return stack_of_cached(cached);
+    }
   }
   if (atomic_load_relaxed(&stack_count) >= caml_max_guarded_stacks) {
     /* The bound is soft: GC at the next safe point, but do allocate. */
@@ -708,6 +733,7 @@ stack_alloc_uncached(mlsize_t wosize, int cache_bucket, int64_t id)
   }
   CAML_EV_COUNTER(EV_C_STACK_CREATED, stack->size);
   stack->cache_bucket = cache_bucket;
+  stack->local_arenas = NULL;
   stack->cont_header = Embedded_cont_hd;
   stack->cont_last_fiber = Val_ptr(NULL);
   stack->cont_gc_regs = NULL;
@@ -781,10 +807,31 @@ alloc_size_class_stack_noexc(mlsize_t wosize, int cache_bucket, value hval,
   stack->idled_from_high = NULL;
   stack->id = id;
   stack->domain_idx = Caml_state->id;
-  stack->local_arenas = NULL;
+#if defined(NATIVE_CODE) && defined(STACK_ALLOCATION)
+  caml_local_arenas* locals = stack->local_arenas;
+  if (locals != NULL) {
+    CAMLassert(locals->count == 1
+               && locals->capacity == Init_local_arenas_capacity);
+    if (locals->arenas[0].length == caml_init_local_arena_bsize) {
+      struct caml_local_arena a = locals->arenas[0];
+      locals->next_length = a.length;
+      stack->local_sp = 0;
+      stack->local_top = a.base + a.length;
+      stack->local_limit = -(intnat)a.length;
+    } else {
+      stack_free_local_arenas(stack);
+    }
+  } else {
+    stack->local_sp = 0;
+    stack->local_top = NULL;
+    stack->local_limit = 0;
+  }
+#else
+  CAMLassert(stack->local_arenas == NULL);
   stack->local_sp = 0;
   stack->local_top = NULL;
   stack->local_limit = 0;
+#endif
   stack->dynamic = Val_null;
   stack->is_task = false;
   /* Preemptible fibers own TLS state; see fiber.h. */
@@ -1459,6 +1506,7 @@ int caml_try_realloc_stack(asize_t required_space)
   new_stack->sp = Stack_high(new_stack) - stack_used;
   Stack_parent(new_stack) = Stack_parent(old_stack);
 
+  stack_free_local_arenas(new_stack);
   new_stack->local_arenas = caml_refresh_locals(old_stack);
   new_stack->local_sp = old_stack->local_sp;
   new_stack->local_top = old_stack->local_top;
@@ -1573,6 +1621,7 @@ static void unmap_stack_with_guard_pages(struct stack_info* stack)
    [pending_free_stacks] during [caml_sweep_stacks_from_stw]. */
 static void free_stack_memory_unlinked(struct stack_info* stack)
 {
+  CAMLassert(stack->local_arenas == NULL);
 #ifdef STACK_GUARD_PAGES
   if (stack->idled_from_high != NULL) {
     caml_stat_free(stack->base);
@@ -1599,6 +1648,7 @@ static void free_stack_memory_unlinked(struct stack_info* stack)
 
 static void free_stack_memory_or_defer(struct stack_info* stack)
 {
+  stack_free_local_arenas(stack);
 #ifdef STACK_GUARD_PAGES
   /* Release the mapping immediately: [stack] is no longer live or
      cached. Only the small [struct stack_info] header is deferred until
@@ -1734,9 +1784,14 @@ void caml_disable_stack_caches(struct stack_cache* caches)
   }
 }
 
-/* Return the mapping (or other stack memory) of [stack] to its owner's
-   local cache, or free it. The fiber state held on the stack (local
-   allocations, dynamic bindings) must already have been freed or moved. */
+/* Returns the mapping (or other stack memory) of [stack] to its owner's local
+   cache, or frees it.
+
+   While callers are responsible for freeing or moving live fiber state like
+   dynamic bindings and local allocations, they can leave an empty initial
+   local arena attached. This function keeps the arena for the first
+   [Max_retained_local_arenas_per_cache] cached stacks and frees it beyond
+   that limit. */
 static void stack_release_memory(struct stack_info* stack)
 {
   // If this fiber was allocated by a domain at index [domain_idx], the stack
@@ -1770,6 +1825,11 @@ static void stack_release_memory(struct stack_info* stack)
       cache->len -= 1;
       free_stack_memory_or_defer(stack);
     } else {
+#if defined(NATIVE_CODE) && defined(STACK_ALLOCATION)
+      if (len >= Max_retained_local_arenas_per_cache) {
+        stack_free_local_arenas(stack);
+      }
+#endif
       struct cached_stack* cached = cached_of_stack(stack);
       bool freed = false;
       do {
@@ -1813,15 +1873,18 @@ void caml_free_stack (struct stack_info* stack)
 #endif
 
   // Don't need to update local_sp since this is no longer the current stack.
+#if defined(NATIVE_CODE) && defined(STACK_ALLOCATION)
   caml_local_arenas* locals = stack->local_arenas;
   if (locals != NULL) {
-    int count = locals->count;
-    uintnat bsize = caml_free_local_arenas(locals);
-    CAML_GC_MESSAGE(LOCALS,
-                    "Fiber %"ARCH_INT64_PRINTF_FORMAT"d: freed %d local "
-                    "arenas, %"ARCH_INTNAT_PRINTF_FORMAT"u bytes.\n",
-                    (ARCH_INT64_TYPE)stack->id, count, bsize);
+    if (stack->cache_bucket != -1 && caml_local_arenas_can_retain(locals)) {
+      caml_local_arena_debug_clear(locals);
+    } else {
+      stack_free_local_arenas(stack);
+    }
   }
+#else
+  stack_free_local_arenas(stack);
+#endif
 
   stack_release_memory(stack);
 }
@@ -2134,9 +2197,10 @@ void caml_stack_cache_flush_from_stw(void)
     uintnat n = 0;
     flushing[i] = stk;
     while (stk != NULL) {
+      struct stack_info* stack = stack_of_cached(stk);
+      stack_free_local_arenas(stack);
 #ifdef MADV_FREE
       /* Let the OS know we don't care about anything above the guard page. */
-      struct stack_info* stack = stack_of_cached(stk);
       char* data = (char*)Stack_base(stack);
       (void)madvise(data, ((char*)stack->base + stack->size) - data,
                     MADV_FREE);
@@ -2197,6 +2261,7 @@ void caml_stack_cache_trim_from_stw_single(void)
       atomic_exchange(&stack_cache_extra[i].head, NULL);
     while (stk != NULL) {
       struct cached_stack* next = stk->stack.cache_next;
+      CAMLassert(stk->stack.local_arenas == NULL);
       atomic_store_relaxed(&stack_cache_extra[i].len,
                            atomic_load_relaxed(&stack_cache_extra[i].len) - 1);
       free_stack_memory_or_defer(stack_of_cached(stk));
@@ -2207,6 +2272,7 @@ void caml_stack_cache_trim_from_stw_single(void)
     stk = atomic_exchange(&stack_cache_global[i].head, NULL);
     while (stk != NULL) {
       struct cached_stack* next = stk->stack.cache_next;
+      CAMLassert(stk->stack.local_arenas == NULL);
       if (stk->stack.cache_stamp + 1 < current) {
         atomic_store_relaxed(
           &stack_cache_global[i].len,
@@ -2241,6 +2307,7 @@ void caml_stack_cache_compact_from_stw_single(void)
       struct cached_stack* stk = atomic_exchange(&cs[j]->head, NULL);
       while (stk != NULL) {
         struct cached_stack* next = stk->stack.cache_next;
+        CAMLassert(stk->stack.local_arenas == NULL);
         atomic_store_relaxed(&cs[j]->len,
                              atomic_load_relaxed(&cs[j]->len) - 1);
         free_stack_memory_or_defer(stack_of_cached(stk));

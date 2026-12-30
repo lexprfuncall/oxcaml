@@ -834,9 +834,9 @@ static void domain_create(uintnat initial_minor_heap_wsize,
   /* This call may fail, but fatally so we don't need an error path */
   domain_root_register(&domain_state->backtrace_last_exn, Val_unit);
 
-  domain_state->local_sp = 0;
-  domain_state->local_top = NULL;
-  domain_state->local_limit = 0;
+  domain_state->local_sp = domain_state->current_stack->local_sp;
+  domain_state->local_top = domain_state->current_stack->local_top;
+  domain_state->local_limit = domain_state->current_stack->local_limit;
 
   domain_state->compare_unordered = 0;
 
